@@ -80,6 +80,19 @@ stressed.  If nil, unknown words are marked with `scansion-unknown-mark'."
   "Seconds of idle time before refreshing scansion after an edit."
   :type 'number)
 
+(defcustom scansion-allowed-modes '(text-mode)
+  "Major modes (including derivatives) where `scansion-mode' may enable.
+The default, `text-mode', covers plain text, Markdown, and Org.
+Set to nil to allow scansion in any buffer."
+  :type '(repeat symbol))
+
+(defvar scansion-skip-line-functions nil
+  "Abnormal hook deciding whether to skip the current line.
+Each function is called with point at the beginning of the line, with
+no arguments; if any returns non-nil, the line gets no scansion marks.
+Use `add-hook' with LOCAL to install mode-specific predicates.
+Markdown buffers get `scansion-markdown-skip-p' automatically.")
+
 (defcustom scansion-stress-overrides nil
   "Alist of (WORD . PATTERN) global stress overrides.
 WORD is a lowercase string (apostrophes trimmed at the edges).
@@ -401,6 +414,48 @@ the nucleus at that position.")
   (when value
     (push (cons (copy-marker pos) value) scansion--syllable-overrides)))
 
+;;;; Mode-specific line skipping
+
+(defun scansion--markdown-front-matter-p ()
+  "Non-nil if point is inside YAML front matter at buffer start."
+  (save-excursion
+    (let ((pos (point))
+          (limit (save-excursion
+                   (goto-char (point-min))
+                   (forward-line 200)
+                   (point))))
+      (goto-char (point-min))
+      (when (looking-at-p "---[ \t]*$")
+        (forward-line 1)
+        (let ((end (and (re-search-forward
+                         "^\\(?:---\\|\\.\\.\\.\\)[ \t]*$" limit t)
+                        (line-end-position))))
+          (and end (<= pos end)))))))
+
+(defun scansion--markdown-in-fence-p ()
+  "Non-nil if point is inside a ``` or ~~~ fenced code block.
+Fallback used when `markdown-mode' functions are unavailable."
+  (save-excursion
+    (let ((count 0))
+      (while (re-search-backward "^[ \t]*\\(?:```\\|~~~\\)" nil t)
+        (setq count (1+ count)))
+      (cl-oddp count))))
+
+(defun scansion-markdown-skip-p ()
+  "Skip Markdown headings, YAML front matter, and code blocks.
+Called with point at the beginning of the line."
+  (or (looking-at-p "[ \t]*#+[ \t]")                 ; ATX heading
+      (looking-at-p "[ \t]*\\(?:```\\|~~~\\)")       ; fence delimiter
+      ;; Setext heading: text underlined by === or --- on the next line.
+      (save-excursion
+        (and (not (looking-at-p "[ \t]*$"))
+             (zerop (forward-line 1))
+             (looking-at-p "[ \t]*\\(?:=+\\|-+\\)[ \t]*$")))
+      (scansion--markdown-front-matter-p)
+      (if (fboundp 'markdown-code-block-at-point-p)
+          (markdown-code-block-at-point-p)
+        (scansion--markdown-in-fence-p))))
+
 ;;;; Line analysis
 
 (defconst scansion--word-regexp "['’]?[[:alpha:]][[:alpha:]'’]*")
@@ -414,6 +469,10 @@ syllables) applied."
          (eol (line-end-position))
          (overrides (scansion--line-overrides bol eol))
          (result nil))
+    (when (save-excursion
+            (goto-char bol)
+            (run-hook-with-args-until-success 'scansion-skip-line-functions))
+      (setq eol bol))                   ; skip: scan nothing, no marks
     (save-excursion
       (goto-char bol)
       (while (re-search-forward scansion--word-regexp eol t)
@@ -661,9 +720,19 @@ across sessions."
   :lighter " ˘/"
   (if scansion-mode
       (progn
+        (when (and scansion-allowed-modes
+                   (not (apply #'derived-mode-p scansion-allowed-modes)))
+          (setq scansion-mode nil)
+          (user-error "scansion-mode: %s is not derived from %s (see `scansion-allowed-modes')"
+                      major-mode
+                      (mapconcat #'symbol-name scansion-allowed-modes ", ")))
         (add-hook 'after-change-functions #'scansion--after-change nil t)
+        (when (derived-mode-p 'markdown-mode 'gfm-mode)
+          (add-hook 'scansion-skip-line-functions
+                    #'scansion-markdown-skip-p nil t))
         (scansion-refresh))
     (remove-hook 'after-change-functions #'scansion--after-change t)
+    (remove-hook 'scansion-skip-line-functions #'scansion-markdown-skip-p t)
     (when scansion--timer
       (cancel-timer scansion--timer)
       (setq scansion--timer nil))
