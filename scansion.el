@@ -1,10 +1,10 @@
 ;;; scansion.el --- Line-by-line scansion overlays for verse -*- lexical-binding: t; -*-
 
-;; Author: Yaxel Perez <yaxel@alchemicalcomputing.com>
-;; Version: 0.2
+;; Author: Lee B. Cyrano <git@leebriskcyrano.com>
+;; Version: 0.4
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: wp, poetry, prosody
-;; URL: https://github.com/yaxel/emacs-scansion
+;; URL: https://github.com/leebriskCyrano/emacs-prosody
 
 ;;; Commentary:
 
@@ -22,22 +22,24 @@
 ;; spelling analysis is stretched (hiatus splitting: "qui-et") or
 ;; shrunk (silent letters: "stately") to fit.
 ;;
-;; Because scansion is inherently ambiguous ("this" may be stressed or
-;; unstressed depending on context), you can adjust the analysis:
-;;   `scansion-toggle-at-point'        flip a syllable between ˘ and /
-;;   `scansion-elide-at-point'         remove a syllable (o'er, heav'n)
-;;   `scansion-add-syllable-at-point'  add one (belovèd, wingèd)
-;;   `scansion-set-word'               override a word globally
+;; On top of the lexical analysis sits a meter fit: the buffer's
+;; dominant foot is inferred (see `scansion-meter'), each line is
+;; fitted to it, and the marks show the fitted reading — function
+;; words are promoted or demoted to their metrical positions (shown
+;; in the `scansion-promoted' / `scansion-demoted' faces), while
+;; syllables whose lexical stress genuinely resists the meter are
+;; kept and flagged as substitutions (`scansion-substitution' face).
+;; The display is a best fit, not an edited artifact: there are no
+;; per-syllable override commands.
 ;;
-;; `scansion-describe-line' guesses the meter of the current line
-;; (e.g. "iambic pentameter").
-;;
-;; No keybindings are defined; bind the commands as you see fit.
+;; `scansion-describe-line' names the best-fitting meter of the
+;; current line (e.g. "iambic pentameter").
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'seq)
+(require 'prosody-dict)
 
 (defgroup scansion nil
   "Display metrical scansion of verse."
@@ -62,19 +64,21 @@
   "Character marking a syllable of unknown stress."
   :type 'character)
 
-(defcustom scansion-cmudict-file
-  (expand-file-name "cmudict.dict"
-                    (file-name-directory (or load-file-name
-                                             buffer-file-name
-                                             default-directory)))
-  "Path to the CMU pronouncing dictionary file."
-  :type 'file)
-
 (defcustom scansion-guess-unknown t
   "If non-nil, guess stress for words missing from the dictionary.
 Monosyllables are guessed stressed; polysyllables alternate starting
-stressed.  If nil, unknown words are marked with `scansion-unknown-mark'."
+stressed.  If nil, unknown words are marked with `scansion-unknown-mark'.
+Either way, the meter fit treats such syllables as free to move."
   :type 'boolean)
+
+(defcustom scansion-meter 'auto
+  "The meter that lines are fitted to.
+`auto' infers the buffer's dominant foot; nil disables the meter fit,
+showing plain lexical stress; an explicit foot pattern such as (0 1)
+\(iamb) or (1 0 0) (dactyl) forces it."
+  :type '(choice (const :tag "Infer from the buffer" auto)
+                 (const :tag "No meter fit (lexical stress)" nil)
+                 (repeat :tag "Explicit foot" (choice (const 0) (const 1)))))
 
 (defcustom scansion-idle-delay 0.3
   "Seconds of idle time before rescanning the word being typed.
@@ -102,14 +106,6 @@ no arguments; if any returns non-nil, the line gets no scansion marks.
 Use `add-hook' with LOCAL to install mode-specific predicates.
 Markdown buffers get `scansion-markdown-skip-p' automatically.")
 
-(defcustom scansion-stress-overrides nil
-  "Alist of (WORD . PATTERN) global stress overrides.
-WORD is a lowercase string (apostrophes trimmed at the edges).
-PATTERN is a string of digits, one per syllable: 0 = unstressed,
-1 = stressed, 2 = secondary stress.  The pattern's length also
-overrides the syllable count.  For example: ((\"desert\" . \"01\"))."
-  :type '(alist :key-type string :value-type string))
-
 (defcustom scansion-function-words
   '("a" "an" "the" "and" "but" "or" "nor" "so" "yet" "as" "at" "by"
     "for" "from" "in" "of" "off" "on" "to" "up" "with" "am" "are" "is"
@@ -123,8 +119,8 @@ overrides the syllable count.  For example: ((\"desert\" . \"01\"))."
 Compared against words normalized to lowercase with edge apostrophes
 trimmed (so \"'Tis\" matches \"tis\").  The CMU dictionary gives
 citation-form stress, which marks most function words stressed; in
-verse they are usually weak positions.  Toggle individual instances
-with `scansion-toggle-at-point'."
+verse they are usually weak positions.  The meter fit freely promotes
+them into strong positions."
   :type '(repeat string))
 
 ;;;; Faces
@@ -140,6 +136,18 @@ with `scansion-toggle-at-point'."
 (defface scansion-unknown
   '((t :inherit warning))
   "Face for unknown syllable marks.")
+
+(defface scansion-promoted
+  '((t :inherit scansion-stressed :weight normal :slant italic))
+  "Face for syllables the meter promotes into a strong position.")
+
+(defface scansion-demoted
+  '((t :inherit scansion-unstressed :slant italic))
+  "Face for syllables the meter demotes into a weak position.")
+
+(defface scansion-substitution
+  '((t :inherit warning :weight bold))
+  "Face for syllables whose lexical stress resists the meter.")
 
 ;;;; Word normalization
 
@@ -165,54 +173,12 @@ The result has the same length as WORD, so letter indices carry over."
   "Dictionary key for normalized word NORM: trim edge apostrophes."
   (replace-regexp-in-string "\\`'+\\|'+\\'" "" norm))
 
-;;;; CMU dictionary
-
-(defvar scansion--cmudict nil
-  "Hash table mapping words to lists of stress patterns.
-Each value is a list of variants; each variant is a list of stress
-numbers (0, 1, or 2), one per syllable, in pronunciation order.")
-
-(defconst scansion--contractions
-  '(("o'er" (1)) ("e'er" (1)) ("ne'er" (1)) ("e'en" (1))
-    ("howe'er" (0 1)) ("whate'er" (0 1)) ("whene'er" (0 1))
-    ("where'er" (0 1)) ("soe'er" (0 1)))
-  "Poetic contractions absent from cmudict: (WORD VARIANT...).")
-
-(defun scansion--load-cmudict ()
-  "Load the CMU dictionary into `scansion--cmudict' if not yet loaded."
-  (unless scansion--cmudict
-    (unless (file-readable-p scansion-cmudict-file)
-      (user-error "Cannot read cmudict at %s (see `scansion-cmudict-file')"
-                  scansion-cmudict-file))
-    (message "scansion: loading CMU dictionary...")
-    (let ((dict (make-hash-table :test 'equal :size 140000)))
-      (with-temp-buffer
-        (insert-file-contents scansion-cmudict-file)
-        (while (not (eobp))
-          (when (looking-at
-                 "\\([a-z][a-z'._-]*\\)\\(?:([0-9]+)\\)? \\([^#\n]+\\)")
-            (let ((word (match-string 1))
-                  (phones (match-string 2))
-                  (stresses nil)
-                  (start 0))
-              (while (string-match "[012]" phones start)
-                (push (- (aref phones (match-beginning 0)) ?0) stresses)
-                (setq start (match-end 0)))
-              (when stresses
-                (puthash word
-                         (nconc (gethash word dict) (list (nreverse stresses)))
-                         dict))))
-          (forward-line 1)))
-      (pcase-dolist (`(,word . ,variants) scansion--contractions)
-        (puthash word variants dict))
-      (setq scansion--cmudict dict))
-    (message "scansion: loaded %d words" (hash-table-count scansion--cmudict))))
-
 ;;;; Syllabification (columns from spelling)
 
 (defconst scansion--vowels '(?a ?e ?i ?o ?u ?y))
 
 (defun scansion--vowel-p (ch)
+  "Non-nil if CH is a vowel letter (y counts)."
   (memq ch scansion--vowels))
 
 (defun scansion--vowel-groups (word)
@@ -275,7 +241,7 @@ Return (GROUPS . DROPPED) where DROPPED is the removed group, if any."
 (defun scansion--hiatus-split (word groups)
   "Split i/y+vowel hiatus in GROUPS of WORD (Ju-li-a, pro-phe-sy-ing).
 Used for words missing from the dictionary, where proper nouns
-(Lesbia, Ophelia) and nonce words (frumious) are common.  The pairs
+\(Lesbia, Ophelia) and nonce words (frumious) are common.  The pairs
 ia/io/iu and yi split; ie is a digraph (priest, busie) and does not."
   (cl-loop for g in groups
            for a = (aref word (car g))
@@ -320,10 +286,6 @@ there are not enough vowel letters."
 
 ;;;; Per-word analysis
 
-(defun scansion--pattern-to-list (pattern)
-  "Convert a digit string PATTERN like \"010\" to a list (0 1 0)."
-  (mapcar (lambda (c) (- c ?0)) (string-to-list pattern)))
-
 (defun scansion--fit (pattern n)
   "Fit stress list PATTERN to exactly N syllables."
   (let ((len (length pattern)))
@@ -340,11 +302,29 @@ there are not enough vowel letters."
           (setq best v best-d d))))
     best))
 
+(defun scansion--vowelless-word (word key)
+  "Analyze WORD spelled without vowels, as spoken letters often are.
+\"c\" is one syllable (\"cee\") and \"tv\" two, though neither has a
+vowel to hang a mark on; when the dictionary knows KEY, distribute
+the syllables across the word's letters.  Returns nil for words the
+dictionary does not know (\"hmm\")."
+  (let* ((variants (and (prosody-dict-loaded-p)
+                        (prosody-dict-stresses key)))
+         (variant (and variants (scansion--choose-variant variants 1))))
+    (when variant
+      (list (cl-loop for i below (length variant)
+                     collect (min i (1- (length word))))
+            variant
+            (if (cdr variant) 'poly 'mono)))))
+
 (defun scansion--word-syllables (word)
   "Analyze WORD as it appears in the buffer.
-Return (POSITIONS . STRESSES): letter indices of syllable nuclei and
-stress values (0, 1, 2, or nil for unknown), reconciled with the
-dictionary's syllable count."
+Return (POSITIONS STRESSES CLASS): letter indices of syllable nuclei,
+stress values (0, 1, 2, or nil for unknown) reconciled with the
+dictionary's syllable count, and the word's evidence class for the
+meter fit — `func' (monosyllabic function word), `mono' (other
+monosyllable), `poly' (polysyllable), or `guess' (not in the
+dictionary)."
   (let* ((norm (scansion--normalize word))
          (key (scansion--lookup-key norm))
          (adjusted (scansion--silent-adjust norm (scansion--vowel-groups norm)))
@@ -361,11 +341,10 @@ dictionary's syllable count."
       (setq groups (append groups (list dropped))
             dropped nil))
     (let ((estimate (length groups)))
-    (when (or groups dropped)
-      (let* ((override (cdr (assoc key scansion-stress-overrides)))
-             (variants (cond
-                        (override (list (scansion--pattern-to-list override)))
-                        (scansion--cmudict (gethash key scansion--cmudict))))
+    (if (not (or groups dropped))
+        (scansion--vowelless-word word key)
+      (let* ((variants (and (prosody-dict-loaded-p)
+                            (prosody-dict-stresses key)))
              (variant (and variants
                            (scansion--choose-variant variants estimate)))
              (groups (if variants groups
@@ -377,51 +356,20 @@ dictionary's syllable count."
                            (t (length variant))))
              (groups (scansion--reconcile norm groups dropped target))
              (n (length groups))
+             (func (and (= n 1) (member key scansion-function-words)))
              (stresses
               (cond
-               ((and (= n 1) (not override)
-                     (member key scansion-function-words))
-                '(0))
+               (func '(0))
                (variant (scansion--fit variant n))
                ((= n 1) '(1))
                (scansion-guess-unknown
                 (cl-loop for i below n collect (if (cl-evenp i) 1 0)))
-               (t (make-list n nil)))))
-        (cons (mapcar #'car groups) stresses))))))
-
-;;;; Per-syllable overrides (buffer-local, marker-based)
-
-(defvar-local scansion--syllable-overrides nil
-  "Alist of (MARKER . VALUE) local per-syllable overrides.
-VALUE is a stress number (0, 1, 2) or the symbol `elide'.  A stress
-value on a computed nucleus replaces its stress; on a vowel letter
-that is not a nucleus it *adds* a syllable there; `elide' removes
-the nucleus at that position.")
-
-(defun scansion--line-overrides (bol eol)
-  "Return (POS . VALUE) overrides within BOL..EOL, dropping dead markers."
-  (let (result)
-    (setq scansion--syllable-overrides
-          (cl-delete-if (lambda (cell)
-                          (null (marker-position (car cell))))
-                        scansion--syllable-overrides))
-    (pcase-dolist (`(,marker . ,value) scansion--syllable-overrides)
-      (let ((pos (marker-position marker)))
-        (when (and (>= pos bol) (< pos eol))
-          (push (cons pos value) result))))
-    result))
-
-(defun scansion--set-local-override (pos value)
-  "Set (or clear, if VALUE is nil) the syllable override at POS."
-  (setq scansion--syllable-overrides
-        (cl-delete-if (lambda (cell)
-                        (let ((p (marker-position (car cell))))
-                          (when (or (null p) (eq p pos))
-                            (set-marker (car cell) nil)
-                            t)))
-                      scansion--syllable-overrides))
-  (when value
-    (push (cons (copy-marker pos) value) scansion--syllable-overrides)))
+               (t (make-list n nil))))
+             (class (cond (func 'func)
+                          ((null variant) 'guess)
+                          ((= n 1) 'mono)
+                          (t 'poly))))
+        (list (mapcar #'car groups) stresses class))))))
 
 ;;;; Mode-specific line skipping
 
@@ -475,12 +423,11 @@ Dynamically bound during live refresh to the word being typed.")
 
 (defun scansion--line-syllables ()
   "Analyze the current line.
-Return a sorted list of (BUFFER-POS . STRESS) for each syllable
-nucleus, with local overrides (stress changes, elisions, added
-syllables) applied."
+Return a sorted list of (POS STRESS CLASS), one entry per syllable
+nucleus: its buffer position, stress value (0, 1, 2, or nil), and the
+evidence class from `scansion--word-syllables'."
   (let* ((bol (line-beginning-position))
          (eol (line-end-position))
-         (overrides (scansion--line-overrides bol eol))
          (result nil))
     (when (save-excursion
             (goto-char bol)
@@ -493,38 +440,211 @@ syllables) applied."
                               (< (match-beginning 0) (cdr scansion--exclude))
                               (> (match-end 0) (car scansion--exclude))))
                     (scansion--word-syllables (match-string-no-properties 0)))
-          (`(,positions . ,stresses)
+          (`(,positions ,stresses ,class)
            (cl-loop for offset in positions
                     for stress in stresses
-                    do (push (cons (+ (match-beginning 0) offset) stress)
+                    do (push (list (+ (match-beginning 0) offset) stress class)
                              result))))))
-    ;; Apply overrides: replace stress, elide, or add syllables.
-    (pcase-dolist (`(,pos . ,value) overrides)
-      (let ((cell (assq pos result)))
-        (cond
-         ((eq value 'elide)
-          (when cell (setq result (delq cell result))))
-         (cell (setcdr cell value))
-         ((scansion--vowel-p (aref (scansion--normalize
-                                    (char-to-string (char-after pos)))
-                                   0))
-          (push (cons pos value) result)))))
     (sort result #'car-less-than-car)))
+
+;;;; Meter fitting
+
+(defconst scansion--feet
+  '(((0 1)   . "iambic")
+    ((1 0)   . "trochaic")
+    ((0 0 1) . "anapestic")
+    ((1 0 0) . "dactylic"))
+  "Foot patterns and their adjective names, in tie-breaking order.")
+
+(defconst scansion--meter-names
+  ["monometer" "dimeter" "trimeter" "tetrameter"
+   "pentameter" "hexameter" "heptameter" "octameter"])
+
+(defconst scansion--meter-costs
+  '((meter         . 1.0)   ; reading a syllable against the template
+    (func          . 0.5)   ; ...when it is a function word
+    (mono          . 1.8)   ; ...a content monosyllable
+    (poly-stressed . 3.0)   ; ...a polysyllable's stressed syllable
+    (poly-weak     . 0.75)  ; ...a polysyllable's unstressed syllable
+    (secondary     . 0.7)   ; ...a secondary stress
+    (guess         . 0.05)  ; ...a guessed (out-of-dictionary) stress
+    (inversion     . 2.0)   ; substituting a reversed foot
+    (spondee       . 1.6)   ; substituting an all-stressed foot
+    (pyrrhic       . 0.8)   ; substituting an all-unstressed foot
+    (feminine      . 0.5)   ; extra unstressed syllable ending a line
+    (catalexis     . 0.6))  ; truncated first or last foot
+  "Relative costs used when fitting lines to a meter.
+The fit weighs bending a syllable to the template (its evidence
+weight, by word class) against letting it break the meter (a
+substitution's prior).  Tuned against the For Better For Verse
+corpus; see bench/bench.el.")
+
+(defcustom scansion-meter-threshold 0.35
+  "Mean fit cost per syllable above which no meter is inferred.
+Buffers that fit no foot better than this (prose, free verse) are
+displayed with plain lexical stress."
+  :type 'number)
+
+(defsubst scansion--cost (key)
+  "Look up KEY in `scansion--meter-costs'."
+  (cdr (assq key scansion--meter-costs)))
+
+(defun scansion--evidence (stress class)
+  "Cost of displaying a syllable against its lexical STRESS, given CLASS."
+  (cond ((null stress) 0.0)
+        ((eq class 'guess) (scansion--cost 'guess))
+        ((eq stress 2) (scansion--cost 'secondary))
+        ((eq class 'func) (scansion--cost 'func))
+        ((eq class 'mono) (scansion--cost 'mono))
+        ((eq stress 1) (scansion--cost 'poly-stressed))
+        (t (scansion--cost 'poly-weak))))
+
+(defun scansion--arrangements (foot n)
+  "Candidate templates fitting N syllables to FOOT.
+Return a list of (PRIOR FEET TEMPLATE): the arrangement's prior cost,
+its conventional foot count, and a list of expected stresses (0/1) of
+length N.  When N is not a multiple of the foot length, the line
+either runs over into a partial final foot (a feminine ending if the
+leftover expects no stress, a catalectic close if it does) or drops
+the start of its first foot (a headless opening)."
+  (let* ((flen (length foot))
+         (feet (/ n flen))
+         (r (mod n flen))
+         (template (lambda (offset)
+                     (cl-loop for i below n
+                              collect (nth (mod (+ i offset) flen) foot)))))
+    (if (zerop r)
+        (list (list 0.0 feet (funcall template 0)))
+      (let ((tail (cl-subseq foot 0 r)))
+        (list (if (memq 1 tail)
+                  (list (scansion--cost 'catalexis) (1+ feet)
+                        (funcall template 0))
+                (list (scansion--cost 'feminine) (max 1 feet)
+                      (funcall template 0)))
+              (list (scansion--cost 'catalexis) (1+ feet)
+                    (funcall template (- flen r))))))))
+
+(defun scansion--foot-fit (tchunk schunk)
+  "Fit one foot: TCHUNK is the expected stresses, SCHUNK the syllables.
+Each syllable is (POS STRESS CLASS).  Consider the template and the
+classical substitutions (inversion, spondee, pyrrhic); return
+\(COST . MARKS) for the cheapest, where MARKS is a list of
+\(POS STRESS RELATION) — STRESS as displayed, RELATION one of
+`agree', `promoted', `demoted', or `clash' (kept against the meter)."
+  (let ((candidates
+         (list (cons 0.0 tchunk)
+               (cons (scansion--cost 'inversion) (reverse tchunk))
+               (cons (scansion--cost 'spondee) (make-list (length tchunk) 1))
+               (cons (scansion--cost 'pyrrhic) (make-list (length tchunk) 0))))
+        (best-cost 1.0e+INF)
+        (best nil))
+    (pcase-dolist (`(,prior . ,real) candidates)
+      (let ((cost prior)
+            (marks nil))
+        (cl-loop for (pos stress class) in schunk
+                 for r in real
+                 for tmpl in tchunk
+                 for lex = (pcase stress (2 1) (s s))
+                 do (push
+                     (cond
+                      ((null lex)         ; no evidence: read as fitted
+                       (list pos r 'agree))
+                      ((eql lex r)        ; fitted reading keeps the lexis
+                       (list pos stress (if (eql r tmpl) 'agree 'clash)))
+                      (t                  ; fitted reading bends the lexis
+                       (cl-incf cost (scansion--evidence stress class))
+                       (list pos r (if (eql r 1) 'promoted 'demoted))))
+                     marks))
+        (when (< cost best-cost)
+          (setq best-cost cost
+                best (nreverse marks)))))
+    (cons best-cost best)))
+
+(defun scansion--fit-line (sylls foot)
+  "Fit SYLLS, a list of (POS STRESS CLASS), to FOOT.
+Return (COST FEET MARKS): the total fit cost, the conventional foot
+count, and per-syllable marks as in `scansion--foot-fit'."
+  (let ((flen (length foot))
+        (best-cost 1.0e+INF)
+        (best-feet 0)
+        (best-marks nil))
+    (pcase-dolist (`(,prior ,feet ,template) (scansion--arrangements
+                                              foot (length sylls)))
+      (let ((cost prior)
+            (marks nil)
+            (ts template)
+            (ss sylls))
+        (while ss
+          (pcase-let ((`(,c . ,m) (scansion--foot-fit (seq-take ts flen)
+                                                      (seq-take ss flen))))
+            (cl-incf cost c)
+            (setq marks (nconc marks m)
+                  ts (nthcdr flen ts)
+                  ss (nthcdr flen ss))))
+        (when (< cost best-cost)
+          (setq best-cost cost best-feet feet best-marks marks))))
+    (list best-cost best-feet best-marks)))
+
+(defun scansion--all-line-syllables ()
+  "Collect `scansion--line-syllables' for every line of the buffer."
+  (let (acc)
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (let ((sylls (scansion--line-syllables)))
+          (when sylls (push sylls acc)))
+        (forward-line 1)))
+    (nreverse acc)))
+
+(defun scansion--detect-meter (lines)
+  "Pick the foot that best fits LINES (lists of syllables), or nil.
+Returns nil when nothing beats `scansion-meter-threshold' per
+syllable — prose and free verse get no meter fit."
+  (let ((nsyll (apply #'+ (mapcar #'length lines)))
+        (best nil)
+        (best-score scansion-meter-threshold))
+    (when (> nsyll 0)
+      (pcase-dolist (`(,foot . ,_name) scansion--feet)
+        (let ((total 0.0))
+          (dolist (sylls lines)
+            (cl-incf total (car (scansion--fit-line sylls foot))))
+          (let ((score (/ total nsyll)))
+            (when (< score best-score)
+              (setq best foot best-score score))))))
+    best))
+
+(defvar-local scansion--meter-cache 'unset
+  "The buffer's inferred foot, nil for none, or `unset' if stale.")
+
+(defun scansion--current-meter ()
+  "The foot lines are fitted to, per `scansion-meter'; nil for none."
+  (cond ((not (eq scansion-meter 'auto)) scansion-meter)
+        ((not (eq scansion--meter-cache 'unset)) scansion--meter-cache)
+        (t (setq scansion--meter-cache
+                 (scansion--detect-meter (scansion--all-line-syllables))))))
 
 ;;;; Rendering
 
 (defun scansion--line-mark-string ()
   "Return the propertized mark string for the current line, or nil.
-Columns are display columns, so tabs and wide characters align."
-  (let ((syllables (scansion--line-syllables)))
-    (when syllables
-      (let (cells)
+Shows the meter-fitted reading when a meter applies (see
+`scansion-meter'), plain lexical stress otherwise.  Columns are
+display columns, so tabs and wide characters align."
+  (let ((sylls (scansion--line-syllables)))
+    (when sylls
+      (let* ((foot (scansion--current-meter))
+             (fitted (if foot
+                         (nth 2 (scansion--fit-line sylls foot))
+                       (mapcar (pcase-lambda (`(,pos ,stress ,_class))
+                                 (list pos stress 'agree))
+                               sylls)))
+             (cells nil))
         (save-excursion
-          (pcase-dolist (`(,pos . ,stress) syllables)
+          (pcase-dolist (`(,pos ,stress ,relation) fitted)
             (goto-char pos)
-            (push (cons (current-column) stress) cells)))
+            (push (list (current-column) stress relation) cells)))
         (let ((marks (make-string (1+ (caar cells)) ?\s)))
-          (pcase-dolist (`(,col . ,stress) cells)
+          (pcase-dolist (`(,col ,stress ,relation) cells)
             (pcase-let ((`(,char . ,face)
                          (pcase stress
                            (0 (cons scansion-unstressed-mark
@@ -535,6 +655,10 @@ Columns are display columns, so tabs and wide characters align."
                                     'scansion-stressed))
                            (_ (cons scansion-unknown-mark
                                     'scansion-unknown)))))
+              (pcase relation
+                ('promoted (setq face 'scansion-promoted))
+                ('demoted (setq face 'scansion-demoted))
+                ('clash (setq face 'scansion-substitution)))
               (aset marks col char)
               (put-text-property col (1+ col) 'face face marks)))
           marks)))))
@@ -542,11 +666,12 @@ Columns are display columns, so tabs and wide characters align."
 (defvar scansion-mode)
 
 (defun scansion--remove-overlays (start end)
+  "Delete scansion overlays between START and END."
   (remove-overlays start end 'scansion t))
 
 (defun scansion--refresh-region (beg end)
   "Rebuild scansion overlays for the lines touching BEG..END."
-  (scansion--load-cmudict)
+  (prosody-dict-load)
   (with-silent-modifications
     (save-excursion
       (goto-char beg)
@@ -581,6 +706,7 @@ Columns are display columns, so tabs and wide characters align."
       (setq scansion--pending nil))))
 
 (defun scansion--schedule-idle ()
+  "Schedule an idle-time flush of the pending changed region."
   (when scansion--timer
     (cancel-timer scansion--timer))
   (setq scansion--timer
@@ -588,6 +714,7 @@ Columns are display columns, so tabs and wide characters align."
                              #'scansion--flush (current-buffer))))
 
 (defun scansion--after-change (beg end _len)
+  "Track the buffer change BEG..END for refresh."
   (when scansion-mode
     (if scansion--pending
         (progn
@@ -627,142 +754,56 @@ Columns are display columns, so tabs and wide characters align."
                                     (cdr scansion--exclude) 0)))))))
 
 (defun scansion--flush (buffer)
-  "Refresh the pending changed region of BUFFER, if it still exists."
+  "Refresh the pending changed region of BUFFER, if it still exists.
+Re-detects the buffer's meter first; if it changed, every line's fit
+changes with it, so the whole buffer is refreshed."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (setq scansion--timer nil)
       (when scansion-mode
         (pcase (scansion--take-pending)
-          (`(,beg . ,end) (scansion--refresh-region beg end)))))))
+          (`(,beg . ,end)
+           (if (not (eq scansion-meter 'auto))
+               (scansion--refresh-region beg end)
+             (let ((old scansion--meter-cache))
+               (setq scansion--meter-cache 'unset)
+               (if (equal (scansion--current-meter) old)
+                   (scansion--refresh-region beg end)
+                 (scansion--refresh-region (point-min) (point-max)))))))))))
 
 ;;;; Commands
 
 (defun scansion-refresh ()
-  "Recompute scansion overlays for the whole buffer."
+  "Recompute the meter and scansion overlays for the whole buffer."
   (interactive)
   (setq scansion--pending nil)
+  (setq scansion--meter-cache 'unset)
   (scansion--refresh-region (point-min) (point-max)))
 
-(defun scansion--nucleus-at-point ()
-  "Return the buffer position of the syllable nucleus nearest point."
-  (let ((syllables (scansion--line-syllables))
-        (pt (point)))
-    (unless syllables
-      (user-error "No syllables on this line"))
-    (caar (sort syllables
-                (lambda (a b)
-                  (< (abs (- (car a) pt)) (abs (- (car b) pt))))))))
-
-(defun scansion--refresh-line ()
-  (scansion--refresh-region (line-beginning-position) (line-end-position)))
-
-(defun scansion-toggle-at-point (&optional clear)
-  "Toggle the stress mark of the syllable nearest point.
-With prefix argument CLEAR, remove the local override instead."
-  (interactive "P")
-  (let* ((pos (scansion--nucleus-at-point))
-         (current (cdr (assq pos (scansion--line-syllables)))))
-    (scansion--set-local-override
-     pos (unless clear (if (eq current 1) 0 1)))
-    (scansion--refresh-line)))
-
-(defun scansion-elide-at-point (&optional clear)
-  "Elide (remove) the syllable nearest point, as in \"heav'n\" or \"o'er\".
-With prefix argument CLEAR, remove the elision instead."
-  (interactive "P")
-  (let ((pos (if clear (point) (scansion--nucleus-at-point))))
-    (scansion--set-local-override pos (unless clear 'elide))
-    (scansion--refresh-line)))
-
-(defun scansion-add-syllable-at-point ()
-  "Add a syllable on the vowel at point, as in \"belovèd\" or \"wingèd\".
-Point must be on a vowel letter that is not already a nucleus.  The
-new syllable starts unstressed; use `scansion-toggle-at-point' to
-change it, or clear it with \\[universal-argument] \
-\\[scansion-toggle-at-point]."
-  (interactive)
-  (let ((ch (char-after)))
-    (unless (and ch (scansion--vowel-p
-                     (aref (scansion--normalize (char-to-string ch)) 0)))
-      (user-error "Point is not on a vowel"))
-    (when (assq (point) (scansion--line-syllables))
-      (user-error "Already a syllable here"))
-    (scansion--set-local-override (point) 0)
-    (scansion--refresh-line)))
-
-(defun scansion--word-at-point ()
-  "Return the verse word at point, or nil."
-  (save-excursion
-    (skip-chars-backward "[:alpha:]'’")
-    (when (looking-at scansion--word-regexp)
-      (match-string-no-properties 0))))
-
-(defun scansion-set-word (word pattern)
-  "Globally override the stress PATTERN of WORD.
-PATTERN is a digit string, one digit per syllable: 0 = unstressed,
-1 = stressed, 2 = secondary.  Its length also sets the syllable
-count.  An empty pattern removes the override.  Use
-`customize-save-variable' on `scansion-stress-overrides' to persist
-across sessions."
-  (interactive
-   (let* ((w (or (scansion--word-at-point) (read-string "Word: ")))
-          (analysis (progn (scansion--load-cmudict)
-                           (scansion--word-syllables w)))
-          (current (mapconcat (lambda (s) (if s (number-to-string s) "x"))
-                              (cdr analysis) "")))
-     (list w (read-string
-              (format "Stress pattern for %s (currently %s): "
-                      w current)))))
-  (let ((key (scansion--lookup-key (scansion--normalize word))))
-    (setq scansion-stress-overrides
-          (assoc-delete-all key scansion-stress-overrides))
-    (unless (string-empty-p pattern)
-      (unless (string-match-p "\\`[012]+\\'" pattern)
-        (user-error "Pattern must contain only 0, 1, or 2"))
-      (push (cons key pattern) scansion-stress-overrides)))
-  (when scansion-mode (scansion-refresh)))
-
-(defconst scansion--feet
-  '(((1 0)   . "trochaic")
-    ((0 1)   . "iambic")
-    ((0 0 1) . "anapestic")
-    ((1 0 0) . "dactylic"))
-  "Foot patterns and their adjective names.")
-
-(defconst scansion--meter-names
-  ["monometer" "dimeter" "trimeter" "tetrameter"
-   "pentameter" "hexameter" "heptameter" "octameter"])
-
 (defun scansion-describe-line ()
-  "Describe the syllable count and likely meter of the current line."
+  "Describe the syllable count and best-fitting meter of the current line."
   (interactive)
-  (let* ((stresses (mapcar (lambda (s)
-                             ;; Secondary counts as stressed; unknown wild.
-                             (pcase (cdr s) (2 1) (v v)))
-                           (scansion--line-syllables)))
-         (n (length stresses)))
+  (let* ((sylls (scansion--line-syllables))
+         (n (length sylls)))
     (if (zerop n)
         (message "No syllables on this line")
-      (let ((best nil) (best-misses n))
+      (let ((best-cost 1.0e+INF)
+            best-name best-feet best-marks)
         (pcase-dolist (`(,foot . ,name) scansion--feet)
-          (when (zerop (mod n (length foot)))
-            (let ((misses (cl-loop for s in stresses
-                                   for i from 0
-                                   for expected = (nth (mod i (length foot))
-                                                       foot)
-                                   count (and s (/= s expected))))
-                  (feet (/ n (length foot))))
-              (when (and (< misses best-misses)
-                         (<= feet (length scansion--meter-names)))
-                (setq best (format "%s %s" name
-                                   (aref scansion--meter-names (1- feet)))
-                      best-misses misses)))))
-        (message "%d syllables%s" n
-                 (cond ((null best) "")
-                       ((zerop best-misses) (format " — %s" best))
-                       (t (format " — %s (%d substitution%s)"
-                                  best best-misses
-                                  (if (= best-misses 1) "" "s")))))))))
+          (pcase-let ((`(,cost ,feet ,marks) (scansion--fit-line sylls foot)))
+            (when (and (< cost best-cost)
+                       (<= feet (length scansion--meter-names)))
+              (setq best-cost cost best-name name
+                    best-feet feet best-marks marks))))
+        (if (null best-name)
+            (message "%d syllables" n)
+          (let ((clashes (cl-count 'clash best-marks
+                                   :key (lambda (m) (nth 2 m)))))
+            (message "%d syllables — %s %s%s" n best-name
+                     (aref scansion--meter-names (1- best-feet))
+                     (if (zerop clashes) ""
+                       (format " (%d substitution%s)" clashes
+                               (if (= clashes 1) "" "s"))))))))))
 
 ;;;; Minor mode
 
@@ -786,7 +827,8 @@ across sessions."
         (scansion-refresh))
     (remove-hook 'after-change-functions #'scansion--after-change t)
     (remove-hook 'post-command-hook #'scansion--post-command t)
-    (remove-hook 'scansion-skip-line-functions #'scansion-markdown-skip-p t)
+    (unless (bound-and-true-p rhyme-mode)   ; rhyme-mode shares this hook
+      (remove-hook 'scansion-skip-line-functions #'scansion-markdown-skip-p t))
     (when scansion--timer
       (cancel-timer scansion--timer)
       (setq scansion--timer nil))
@@ -794,9 +836,7 @@ across sessions."
       (set-marker (car scansion--pending) nil)
       (set-marker (cdr scansion--pending) nil)
       (setq scansion--pending nil))
-    (dolist (cell scansion--syllable-overrides)
-      (set-marker (car cell) nil))
-    (setq scansion--syllable-overrides nil)
+    (setq scansion--meter-cache 'unset)
     (scansion--remove-overlays (point-min) (point-max))))
 
 (provide 'scansion)

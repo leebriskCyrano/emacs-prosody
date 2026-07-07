@@ -19,7 +19,8 @@
   (file-name-directory (directory-file-name
                         (file-name-directory load-file-name))))
 
-(load (expand-file-name "scansion.el" scansion-bench--root) nil t)
+(add-to-list 'load-path scansion-bench--root)
+(require 'scansion)
 
 (defun scansion-bench--parse-file (file)
   (with-temp-buffer
@@ -84,16 +85,31 @@ Each reading is a list of 0/1.  `|' separates alternative scansions,
   "Number of positions where lists A and B disagree."
   (cl-loop for x in a for y in b count (not (eql x y))))
 
-(defun scansion-bench--ours (text)
-  "Run scansion.el on TEXT, return list of stress values (2 counts as 1)."
+(defun scansion-bench--sylls (text)
+  "Run scansion.el's line analysis on TEXT, one line of verse."
   (with-temp-buffer
     (insert text)
     (goto-char (point-min))
-    (mapcar (lambda (s) (pcase (cdr s) (2 1) (v v)))
-            (scansion--line-syllables))))
+    (scansion--line-syllables)))
+
+(defun scansion-bench--lexical (sylls)
+  "Lexical stress values of SYLLS, secondary counting as stressed."
+  (mapcar (lambda (s) (pcase (nth 1 s) (2 1) (v v))) sylls))
+
+(defun scansion-bench--fitted (sylls foot)
+  "Meter-fitted stress values of SYLLS against FOOT (nil = lexical)."
+  (if (null foot)
+      (scansion-bench--lexical sylls)
+    (mapcar (lambda (m) (pcase (nth 1 m) (2 1) (v v)))
+            (nth 2 (scansion--fit-line sylls foot)))))
+
+(defun scansion-bench--best (candidates ours)
+  "The gold reading in CANDIDATES closest to OURS."
+  (car (cl-sort (copy-sequence candidates) #'<
+                :key (lambda (r) (scansion-bench--diff r ours)))))
 
 (defun scansion-bench-run ()
-  (scansion--load-cmudict)
+  (prosody-dict-load)
   (let* ((dir (expand-file-name "bench/data/for_better_for_verse/poems"
                                 scansion-bench--root))
          (files (cl-remove-if
@@ -101,59 +117,79 @@ Each reading is a list of 0/1.  `|' separates alternative scansions,
                  (directory-files dir t "\\.xml\\'")))
          (n-lines 0) (n-unparseable 0)
          (n-count-ok 0)
-         (n-syl 0) (n-syl-ok 0) (n-syl-iamb 0)
-         (n-exact 0)
+         (n-syl 0) (n-syl-lex 0) (n-syl-fit 0) (n-syl-iamb 0)
+         (n-exact-lex 0) (n-exact-fit 0)
+         (meters nil)
          (count-errors nil) (stress-errors nil))
     (dolist (file files)
-      (dolist (entry (scansion-bench--lines (scansion-bench--parse-file file)))
-        (let* ((text (car entry))
-               (gold (scansion-bench--gold (cdr entry))))
+      (let* ((analyzed
+              (mapcar (lambda (entry)
+                        (list (car entry)
+                              (scansion-bench--gold (cdr entry))
+                              (scansion-bench--sylls (car entry))))
+                      (scansion-bench--lines (scansion-bench--parse-file file))))
+             ;; Whole-poem meter detection, as scansion-mode would do it.
+             (foot (scansion--detect-meter
+                    (delq nil (mapcar (lambda (a) (nth 2 a)) analyzed)))))
+        (cl-incf (alist-get (or (cdr (assoc foot scansion--feet)) "none")
+                            meters 0 nil #'equal))
+        (pcase-dolist (`(,text ,gold ,sylls) analyzed)
           (if (not gold)
               (cl-incf n-unparseable)
             (cl-incf n-lines)
-            (let* ((ours (scansion-bench--ours text))
-                   (candidates (cl-remove (length ours) gold
+            (let* ((lex (scansion-bench--lexical sylls))
+                   (candidates (cl-remove (length lex) gold
                                           :key #'length :test-not #'eql)))
               (if (null candidates)
                   (push (list (mapconcat
                                #'number-to-string
                                (cl-remove-duplicates (mapcar #'length gold))
                                "/")
-                              (length ours) text (file-name-base file))
+                              (length lex) text (file-name-base file))
                         count-errors)
                 (cl-incf n-count-ok)
-                ;; Score against the best-matching alternative reading.
-                (let* ((reading (car (cl-sort candidates #'<
-                                              :key (lambda (r)
-                                                     (scansion-bench--diff
-                                                      r ours)))))
-                       (wrong (scansion-bench--diff reading ours)))
-                  (cl-loop for g in reading
-                           for o in ours
+                ;; Score each metric against its best-matching alternative.
+                (let* ((fit (scansion-bench--fitted sylls foot))
+                       (reading-lex (scansion-bench--best candidates lex))
+                       (reading-fit (scansion-bench--best candidates fit))
+                       (wrong-lex (scansion-bench--diff reading-lex lex))
+                       (wrong-fit (scansion-bench--diff reading-fit fit)))
+                  (cl-loop for g in reading-lex
                            for i from 0
                            do (cl-incf n-syl)
-                              (when (eql g o) (cl-incf n-syl-ok))
                               (when (eql g (if (cl-oddp i) 1 0))
                                 (cl-incf n-syl-iamb)))
-                  (if (zerop wrong) (cl-incf n-exact)
-                    (push (cons wrong (list text reading ours))
+                  (cl-incf n-syl-lex (- (length lex) wrong-lex))
+                  (cl-incf n-syl-fit (- (length fit) wrong-fit))
+                  (when (zerop wrong-lex) (cl-incf n-exact-lex))
+                  (if (zerop wrong-fit) (cl-incf n-exact-fit)
+                    (push (cons wrong-fit (list text reading-fit fit))
                           stress-errors)))))))))
     (princ (format "poems:                 %d\n" (length files)))
+    (princ (format "detected meters:       %s\n"
+                   (mapconcat (lambda (m) (format "%s %d" (car m) (cdr m)))
+                              (cl-sort meters #'> :key #'cdr) ", ")))
     (princ (format "lines with gold:       %d  (+%d unparseable real=)\n"
                    n-lines n-unparseable))
     (princ (format "syllable-count acc:    %.1f%%  (%d/%d lines)\n"
                    (* 100.0 (/ n-count-ok 1.0 n-lines)) n-count-ok n-lines))
-    (princ (format "per-syllable stress:   %.1f%%  (%d/%d, count-matched lines)\n"
-                   (* 100.0 (/ n-syl-ok 1.0 n-syl)) n-syl-ok n-syl))
+    (princ (format "stress, lexical:       %.1f%%  (%d/%d, count-matched lines)\n"
+                   (* 100.0 (/ n-syl-lex 1.0 n-syl)) n-syl-lex n-syl))
+    (princ (format "stress, meter-fitted:  %.1f%%  (%d/%d)\n"
+                   (* 100.0 (/ n-syl-fit 1.0 n-syl)) n-syl-fit n-syl))
     (princ (format "  always-iambic base:  %.1f%%\n"
                    (* 100.0 (/ n-syl-iamb 1.0 n-syl))))
-    (princ (format "line exact match:      %.1f%%  (%d/%d)\n"
-                   (* 100.0 (/ n-exact 1.0 n-count-ok)) n-exact n-count-ok))
+    (princ (format "exact match, lexical:  %.1f%%  (%d/%d)\n"
+                   (* 100.0 (/ n-exact-lex 1.0 n-count-ok))
+                   n-exact-lex n-count-ok))
+    (princ (format "exact match, fitted:   %.1f%%  (%d/%d)\n"
+                   (* 100.0 (/ n-exact-fit 1.0 n-count-ok))
+                   n-exact-fit n-count-ok))
     (princ "\nSample count mismatches (gold vs ours):\n")
     (setq count-errors (nreverse count-errors))
     (dolist (e (cl-subseq count-errors 0 (min 30 (length count-errors))))
       (princ (apply #'format "  %3s vs %2d  %-60s [%s]\n" e)))
-    (princ "\nWorst stress mismatches on count-matched lines:\n")
+    (princ "\nWorst fitted-stress mismatches on count-matched lines:\n")
     (setq stress-errors (cl-sort stress-errors #'> :key #'car))
     (dolist (e (cl-subseq stress-errors 0 (min 10 (length stress-errors))))
       (pcase-let ((`(,wrong ,text ,gold ,ours) (cons (car e) (cdr e))))
