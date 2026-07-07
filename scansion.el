@@ -77,8 +77,17 @@ stressed.  If nil, unknown words are marked with `scansion-unknown-mark'."
   :type 'boolean)
 
 (defcustom scansion-idle-delay 0.3
-  "Seconds of idle time before refreshing scansion after an edit."
+  "Seconds of idle time before rescanning the word being typed.
+Edited lines refresh immediately, but the word at point is skipped
+while you are typing it and rescanned after this pause.  Bulk changes
+larger than `scansion-live-line-limit' also wait for this delay."
   :type 'number)
+
+(defcustom scansion-live-line-limit 200
+  "Maximum number of changed lines to re-scan immediately per command.
+Larger changes (bulk pastes, reverts) are refreshed after
+`scansion-idle-delay' of idle time instead."
+  :type 'integer)
 
 (defcustom scansion-allowed-modes '(text-mode)
   "Major modes (including derivatives) where `scansion-mode' may enable.
@@ -460,6 +469,10 @@ Called with point at the beginning of the line."
 
 (defconst scansion--word-regexp "['’]?[[:alpha:]][[:alpha:]'’]*")
 
+(defvar scansion--exclude nil
+  "When non-nil, a (BEG . END) region whose words are not scanned.
+Dynamically bound during live refresh to the word being typed.")
+
 (defun scansion--line-syllables ()
   "Analyze the current line.
 Return a sorted list of (BUFFER-POS . STRESS) for each syllable
@@ -476,7 +489,10 @@ syllables) applied."
     (save-excursion
       (goto-char bol)
       (while (re-search-forward scansion--word-regexp eol t)
-        (pcase (scansion--word-syllables (match-string-no-properties 0))
+        (pcase (and (not (and scansion--exclude
+                              (< (match-beginning 0) (cdr scansion--exclude))
+                              (> (match-end 0) (car scansion--exclude))))
+                    (scansion--word-syllables (match-string-no-properties 0)))
           (`(,positions . ,stresses)
            (cl-loop for offset in positions
                     for stress in stresses
@@ -549,11 +565,27 @@ Columns are display columns, so tabs and wide characters align."
                            (concat marks (propertize "\n" 'cursor t))))))
         (forward-line 1)))))
 
-;;;; Change tracking and idle refresh
+;;;; Change tracking: live refresh with idle fallback
 
 (defvar-local scansion--timer nil)
 (defvar-local scansion--pending nil
   "Markers (BEG . END) bounding unrefreshed changes, or nil.")
+
+(defun scansion--take-pending ()
+  "Return (BEG . END) of the pending region and clear it, or nil."
+  (when scansion--pending
+    (prog1 (cons (marker-position (car scansion--pending))
+                 (marker-position (cdr scansion--pending)))
+      (set-marker (car scansion--pending) nil)
+      (set-marker (cdr scansion--pending) nil)
+      (setq scansion--pending nil))))
+
+(defun scansion--schedule-idle ()
+  (when scansion--timer
+    (cancel-timer scansion--timer))
+  (setq scansion--timer
+        (run-with-idle-timer scansion-idle-delay nil
+                             #'scansion--flush (current-buffer))))
 
 (defun scansion--after-change (beg end _len)
   (when scansion-mode
@@ -564,24 +596,44 @@ Columns are display columns, so tabs and wide characters align."
           (set-marker (cdr scansion--pending)
                       (max end (marker-position (cdr scansion--pending)))))
       (setq scansion--pending (cons (copy-marker beg) (copy-marker end t))))
-    (when scansion--timer
-      (cancel-timer scansion--timer))
-    (setq scansion--timer
-          (run-with-idle-timer scansion-idle-delay nil
-                               #'scansion--flush (current-buffer)))))
+    ;; Fallback for changes outside the command loop (processes, timers).
+    (scansion--schedule-idle)))
+
+(defun scansion--typed-word-bounds ()
+  "Bounds of the word point is inside or just after, else nil."
+  (let ((pt (point)))
+    (save-excursion
+      (skip-chars-backward "[:alpha:]'’")
+      (and (< (point) pt)
+           (looking-at scansion--word-regexp)
+           (>= (match-end 0) pt)
+           (cons (match-beginning 0) (match-end 0))))))
+
+(defun scansion--post-command ()
+  "Refresh changed lines immediately, skipping the word being typed."
+  (when (and scansion-mode scansion--pending)
+    (let ((beg (marker-position (car scansion--pending)))
+          (end (marker-position (cdr scansion--pending))))
+      (when (<= (count-lines beg (max beg end)) scansion-live-line-limit)
+        (scansion--take-pending)
+        (let ((scansion--exclude (scansion--typed-word-bounds)))
+          (scansion--refresh-region beg end)
+          (if (not scansion--exclude)
+              (when scansion--timer
+                (cancel-timer scansion--timer)
+                (setq scansion--timer nil))
+            ;; One more pass for the excluded word, after a pause.
+            (scansion--after-change (car scansion--exclude)
+                                    (cdr scansion--exclude) 0)))))))
 
 (defun scansion--flush (buffer)
   "Refresh the pending changed region of BUFFER, if it still exists."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (setq scansion--timer nil)
-      (when (and scansion-mode scansion--pending)
-        (let ((beg (marker-position (car scansion--pending)))
-              (end (marker-position (cdr scansion--pending))))
-          (set-marker (car scansion--pending) nil)
-          (set-marker (cdr scansion--pending) nil)
-          (setq scansion--pending nil)
-          (scansion--refresh-region beg end))))))
+      (when scansion-mode
+        (pcase (scansion--take-pending)
+          (`(,beg . ,end) (scansion--refresh-region beg end)))))))
 
 ;;;; Commands
 
@@ -727,11 +779,13 @@ across sessions."
                       major-mode
                       (mapconcat #'symbol-name scansion-allowed-modes ", ")))
         (add-hook 'after-change-functions #'scansion--after-change nil t)
+        (add-hook 'post-command-hook #'scansion--post-command nil t)
         (when (derived-mode-p 'markdown-mode 'gfm-mode)
           (add-hook 'scansion-skip-line-functions
                     #'scansion-markdown-skip-p nil t))
         (scansion-refresh))
     (remove-hook 'after-change-functions #'scansion--after-change t)
+    (remove-hook 'post-command-hook #'scansion--post-command t)
     (remove-hook 'scansion-skip-line-functions #'scansion-markdown-skip-p t)
     (when scansion--timer
       (cancel-timer scansion--timer)

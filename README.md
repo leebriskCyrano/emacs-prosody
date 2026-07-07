@@ -40,6 +40,11 @@ In `config.el`:
 
 Then `doom sync`, and `M-x scansion-mode` in any buffer of verse.
 
+The mode enables only in `text-mode`-derived buffers (plain text,
+Markdown, Org) — see `scansion-allowed-modes`.  In Markdown buffers,
+headings, YAML front matter, and code blocks are left unmarked; other
+modes can opt lines out via `scansion-skip-line-functions`.
+
 ## Commands
 
 No keybindings are defined; bind these however you like (or just use `M-x`).
