@@ -150,12 +150,12 @@ Each reading is a list of 0/1.  `|' separates alternative scansions,
     (princ (format "line exact match:      %.1f%%  (%d/%d)\n"
                    (* 100.0 (/ n-exact 1.0 n-count-ok)) n-exact n-count-ok))
     (princ "\nSample count mismatches (gold vs ours):\n")
-    (dolist (e (cl-subseq (nreverse count-errors)
-                          0 (min 15 (length count-errors))))
+    (setq count-errors (nreverse count-errors))
+    (dolist (e (cl-subseq count-errors 0 (min 30 (length count-errors))))
       (princ (apply #'format "  %3s vs %2d  %-60s [%s]\n" e)))
     (princ "\nWorst stress mismatches on count-matched lines:\n")
-    (dolist (e (cl-subseq (cl-sort stress-errors #'> :key #'car)
-                          0 (min 10 (length stress-errors))))
+    (setq stress-errors (cl-sort stress-errors #'> :key #'car))
+    (dolist (e (cl-subseq stress-errors 0 (min 10 (length stress-errors))))
       (pcase-let ((`(,wrong ,text ,gold ,ours) (cons (car e) (cdr e))))
         (princ (format "  %d wrong: %s\n    gold %s\n    ours %s\n"
                        wrong text

@@ -1,10 +1,10 @@
 ;;; scansion.el --- Line-by-line scansion overlays for verse -*- lexical-binding: t; -*-
 
 ;; Author: Yaxel Perez <yaxel@alchemicalcomputing.com>
-;; Version: 0.1
+;; Version: 0.2
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: wp, poetry, prosody
-;; URL: https://github.com/yaxel/emacs-prosody
+;; URL: https://github.com/yaxel/emacs-scansion
 
 ;;; Commentary:
 
@@ -16,14 +16,18 @@
 ;;
 ;; Stress data comes from the CMU Pronouncing Dictionary (cmudict.dict,
 ;; expected alongside this file).  Syllable *columns* are derived from
-;; spelling (vowel groups with silent-e handling); stress *values* come
-;; from cmudict, preferring the pronunciation variant whose syllable
-;; count matches the spelling analysis.
+;; spelling (vowel groups with silent-e handling); syllable *counts* and
+;; stress *values* come from cmudict: when spelling and dictionary
+;; disagree on the number of syllables, the dictionary wins and the
+;; spelling analysis is stretched (hiatus splitting: "qui-et") or
+;; shrunk (silent letters: "stately") to fit.
 ;;
 ;; Because scansion is inherently ambiguous ("this" may be stressed or
-;; unstressed depending on context), you can toggle any syllable's mark
-;; with `scansion-toggle-at-point', or override a word globally with
-;; `scansion-set-word'.
+;; unstressed depending on context), you can adjust the analysis:
+;;   `scansion-toggle-at-point'        flip a syllable between ˘ and /
+;;   `scansion-elide-at-point'         remove a syllable (o'er, heav'n)
+;;   `scansion-add-syllable-at-point'  add one (belovèd, wingèd)
+;;   `scansion-set-word'               override a word globally
 ;;
 ;; `scansion-describe-line' guesses the meter of the current line
 ;; (e.g. "iambic pentameter").
@@ -78,9 +82,10 @@ stressed.  If nil, unknown words are marked with `scansion-unknown-mark'."
 
 (defcustom scansion-stress-overrides nil
   "Alist of (WORD . PATTERN) global stress overrides.
-WORD is a lowercase string.  PATTERN is a string of digits, one per
-syllable: 0 = unstressed, 1 = stressed, 2 = secondary stress.
-For example: ((\"desert\" . \"01\"))."
+WORD is a lowercase string (apostrophes trimmed at the edges).
+PATTERN is a string of digits, one per syllable: 0 = unstressed,
+1 = stressed, 2 = secondary stress.  The pattern's length also
+overrides the syllable count.  For example: ((\"desert\" . \"01\"))."
   :type '(alist :key-type string :value-type string))
 
 (defcustom scansion-function-words
@@ -90,12 +95,14 @@ For example: ((\"desert\" . \"01\"))."
     "would" "may" "might" "must" "do" "does" "did" "has" "have" "had"
     "it" "its" "his" "her" "him" "my" "your" "their" "our" "us" "them"
     "that" "this" "these" "those" "if" "than" "then" "when" "while"
-    "there" "here" "not" "o" "oh" "'tis" "'twas" "th'" "ye"
+    "there" "here" "not" "o" "oh" "tis" "twas" "th" "ye"
     "thou" "thy" "thee")
   "Monosyllabic words treated as unstressed by default.
-The CMU dictionary gives citation-form stress, which marks most
-function words stressed; in verse they are usually weak positions.
-Toggle individual instances with `scansion-toggle-at-point'."
+Compared against words normalized to lowercase with edge apostrophes
+trimmed (so \"'Tis\" matches \"tis\").  The CMU dictionary gives
+citation-form stress, which marks most function words stressed; in
+verse they are usually weak positions.  Toggle individual instances
+with `scansion-toggle-at-point'."
   :type '(repeat string))
 
 ;;;; Faces
@@ -112,12 +119,42 @@ Toggle individual instances with `scansion-toggle-at-point'."
   '((t :inherit warning))
   "Face for unknown syllable marks.")
 
+;;;; Word normalization
+
+(defconst scansion--accent-map
+  '((?à . ?a) (?á . ?a) (?â . ?a) (?ä . ?a) (?ā . ?a)
+    (?è . ?e) (?é . ?e) (?ê . ?e) (?ë . ?e) (?ē . ?e)
+    (?ì . ?i) (?í . ?i) (?î . ?i) (?ï . ?i) (?ī . ?i)
+    (?ò . ?o) (?ó . ?o) (?ô . ?o) (?ö . ?o) (?ō . ?o)
+    (?ù . ?u) (?ú . ?u) (?û . ?u) (?ü . ?u) (?ū . ?u)
+    (?’ . ?'))
+  "Length-preserving character folds applied before analysis.")
+
+(defun scansion--normalize (word)
+  "Downcase WORD, folding accents and curly apostrophes.
+The result has the same length as WORD, so letter indices carry over."
+  (let ((s (downcase word)))
+    (dotimes (i (length s))
+      (let ((fold (assq (aref s i) scansion--accent-map)))
+        (when fold (aset s i (cdr fold)))))
+    s))
+
+(defun scansion--lookup-key (norm)
+  "Dictionary key for normalized word NORM: trim edge apostrophes."
+  (replace-regexp-in-string "\\`'+\\|'+\\'" "" norm))
+
 ;;;; CMU dictionary
 
 (defvar scansion--cmudict nil
   "Hash table mapping words to lists of stress patterns.
 Each value is a list of variants; each variant is a list of stress
 numbers (0, 1, or 2), one per syllable, in pronunciation order.")
+
+(defconst scansion--contractions
+  '(("o'er" (1)) ("e'er" (1)) ("ne'er" (1)) ("e'en" (1))
+    ("howe'er" (0 1)) ("whate'er" (0 1)) ("whene'er" (0 1))
+    ("where'er" (0 1)) ("soe'er" (0 1)))
+  "Poetic contractions absent from cmudict: (WORD VARIANT...).")
 
 (defun scansion--load-cmudict ()
   "Load the CMU dictionary into `scansion--cmudict' if not yet loaded."
@@ -144,6 +181,8 @@ numbers (0, 1, or 2), one per syllable, in pronunciation order.")
                          (nconc (gethash word dict) (list (nreverse stresses)))
                          dict))))
           (forward-line 1)))
+      (pcase-dolist (`(,word . ,variants) scansion--contractions)
+        (puthash word variants dict))
       (setq scansion--cmudict dict))
     (message "scansion: loaded %d words" (hash-table-count scansion--cmudict))))
 
@@ -155,55 +194,109 @@ numbers (0, 1, or 2), one per syllable, in pronunciation order.")
   (memq ch scansion--vowels))
 
 (defun scansion--vowel-groups (word)
-  "Return list of start indices of vowel groups in lowercase WORD.
-Word-initial y is treated as a consonant."
-  (let ((i 0) (len (length word)) (groups nil) (in-vowel nil))
+  "Return vowel groups of normalized WORD, as lists of letter indices.
+Word-initial y and u-after-q are treated as consonants."
+  (let ((i 0) (len (length word)) (groups nil) (current nil))
     (while (< i len)
       (let* ((ch (aref word i))
              (v (and (scansion--vowel-p ch)
-                     (not (and (eq ch ?y) (= i 0))))))
+                     (not (and (eq ch ?y) (= i 0)))
+                     (not (and (eq ch ?u) (> i 0)
+                               (eq (aref word (1- i)) ?q))))))
         (if v
-            (unless in-vowel
-              (push i groups)
-              (setq in-vowel t))
-          (setq in-vowel nil)))
+            (push i current)
+          (when current
+            (push (nreverse current) groups)
+            (setq current nil))))
       (setq i (1+ i)))
+    (when current (push (nreverse current) groups))
     (nreverse groups)))
 
-(defun scansion--syllable-positions (word)
-  "Return indices of syllable nuclei in WORD, per spelling heuristics.
-Handles silent final -e, -ed, and -es, and the consonant+le rule."
-  (let* ((word (downcase word))
-         (groups (scansion--vowel-groups word))
-         (len (length word)))
+(defun scansion--silent-adjust (word groups)
+  "Apply silent -e/-ed/-es spelling rules to GROUPS of WORD.
+Return (GROUPS . DROPPED) where DROPPED is the removed group, if any."
+  (let ((len (length word))
+        (dropped nil))
     (when (and (> (length groups) 1) (> len 2))
-      (let* ((last (car (last groups)))
-             (prev (aref word (1- last))))
-        (cond
-         ;; Final lone "-e": silent (care) unless consonant+le (table).
-         ((and (= last (1- len)) (eq (aref word last) ?e))
-          (unless (and (eq prev ?l)
-                       (>= last 2)
-                       (not (scansion--vowel-p (aref word (- last 2)))))
-            (setq groups (butlast groups))))
-         ;; Final "-ed": silent (walked) unless after t/d (wanted).
-         ((and (= last (- len 2))
-               (eq (aref word last) ?e)
-               (eq (aref word (1- len)) ?d))
-          (unless (memq prev '(?t ?d))
-            (setq groups (butlast groups))))
-         ;; Final "-es": silent (makes) unless after a sibilant (boxes).
-         ((and (= last (- len 2))
-               (eq (aref word last) ?e)
-               (eq (aref word (1- len)) ?s))
-          (unless (or (memq prev '(?s ?x ?z ?c ?g ?j))
-                      (and (eq prev ?h)
-                           (>= last 2)
-                           (memq (aref word (- last 2)) '(?c ?s))))
-            (setq groups (butlast groups)))))))
+      (let* ((last-group (car (last groups)))
+             (start (car last-group))
+             (prev (aref word (1- start)))
+             (lone-e (and (null (cdr last-group))
+                          (eq (aref word start) ?e))))
+        (cl-flet ((c+le-p ()
+                    ;; Consonant+le keeps its syllable (ta-ble), but a
+                    ;; doubled l does not (Middle English "smalle").
+                    (and (eq prev ?l)
+                         (>= start 2)
+                         (let ((before (aref word (- start 2))))
+                           (and (not (scansion--vowel-p before))
+                                (not (eq before ?l)))))))
+          (cond
+           ;; Final lone "-e": silent (care) unless consonant+le (table).
+           ((and lone-e (= start (1- len)))
+            (unless (c+le-p)
+              (setq groups (butlast groups) dropped last-group)))
+           ;; Final "-ed": silent (walked) unless after t/d (wanted)
+           ;; or consonant+l (startled, burbled).
+           ((and lone-e (= start (- len 2)) (eq (aref word (1- len)) ?d))
+            (unless (or (memq prev '(?t ?d)) (c+le-p))
+              (setq groups (butlast groups) dropped last-group)))
+           ;; Final "-es": silent (makes) unless after a sibilant (boxes).
+           ((and lone-e (= start (- len 2)) (eq (aref word (1- len)) ?s))
+            (unless (or (memq prev '(?s ?x ?z ?c ?g ?j))
+                        (and (eq prev ?h)
+                             (>= start 2)
+                             (memq (aref word (- start 2)) '(?c ?s))))
+              (setq groups (butlast groups) dropped last-group)))))))
+    (cons groups dropped)))
+
+(defun scansion--hiatus-split (word groups)
+  "Split i/y+vowel hiatus in GROUPS of WORD (Ju-li-a, pro-phe-sy-ing).
+Used for words missing from the dictionary, where proper nouns
+(Lesbia, Ophelia) and nonce words (frumious) are common.  The pairs
+ia/io/iu and yi split; ie is a digraph (priest, busie) and does not."
+  (cl-loop for g in groups
+           for a = (aref word (car g))
+           for b = (and (cdr g) (aref word (cadr g)))
+           if (or (and (memq a '(?i ?y)) (memq b '(?a ?o ?u)))
+                  (and (eq a ?y) (eq b ?i)))
+           append (list (list (car g)) (cdr g))
+           else collect g))
+
+(defun scansion--reconcile (word groups dropped target)
+  "Stretch or shrink GROUPS of WORD toward TARGET syllables.
+Expanding restores DROPPED (a silent group) and then splits
+multi-letter groups (hiatus: qui-et, po-em).  Shrinking removes lone
+`e' groups first (state-ly), then trailing groups.  Returns the
+adjusted group list; the result may still fall short of TARGET if
+there are not enough vowel letters."
+  (let ((n (length groups)))
+    ;; Expand.
+    (when (and dropped (< n target))
+      (setq groups (append groups (list dropped))
+            n (1+ n)))
+    (while (and (< n target) (cl-find-if #'cdr groups))
+      (let ((widest (cl-reduce (lambda (a b)
+                                 (if (>= (length a) (length b)) a b))
+                               groups)))
+        (setq groups (cl-loop for g in groups
+                              if (eq g widest)
+                              append (list (list (car g)) (cdr g))
+                              else collect g)
+              n (1+ n))))
+    ;; Shrink.
+    (while (> n target)
+      (let ((victim (cl-find-if (lambda (g)
+                                  (and (null (cdr g))
+                                       (eq (aref word (car g)) ?e)))
+                                (cdr (reverse groups)))))
+        (setq groups (if victim
+                         (cl-remove victim groups :test #'eq)
+                       (butlast groups))
+              n (1- n))))
     groups))
 
-;;;; Stress assignment
+;;;; Per-word analysis
 
 (defun scansion--pattern-to-list (pattern)
   "Convert a digit string PATTERN like \"010\" to a list (0 1 0)."
@@ -216,48 +309,88 @@ Handles silent final -e, -ed, and -es, and the consonant+le rule."
           ((> len n) (seq-take pattern n))
           (t (append pattern (make-list (- n len) 0))))))
 
-(defun scansion--word-stress (word n)
-  "Return a list of N stress values for WORD.
-Values are 0 (unstressed), 1 (stressed), 2 (secondary), or nil (unknown)."
-  (let* ((w (downcase word))
-         (override (cdr (assoc w scansion-stress-overrides)))
-         (variants (and scansion--cmudict (gethash w scansion--cmudict))))
-    (cond
-     (override
-      (scansion--fit (scansion--pattern-to-list override) n))
-     ;; Monosyllabic function words: weak by default.
-     ((and (= n 1) (member w scansion-function-words))
-      '(0))
-     ;; cmudict: prefer the variant with a matching syllable count.
-     (variants
-      (scansion--fit (or (cl-find n variants :key #'length) (car variants)) n))
-     ;; Unknown word.
-     ((= n 1) '(1))
-     (scansion-guess-unknown
-      (cl-loop for i below n collect (if (cl-evenp i) 1 0)))
-     (t (make-list n nil)))))
+(defun scansion--choose-variant (variants estimate)
+  "Pick from VARIANTS the stress list closest in length to ESTIMATE."
+  (let ((best nil) (best-d most-positive-fixnum))
+    (dolist (v variants)
+      (let ((d (abs (- (length v) estimate))))
+        (when (< d best-d)
+          (setq best v best-d d))))
+    best))
 
-(defun scansion--mark (stress)
-  "Return (CHAR . FACE) for STRESS value."
-  (pcase stress
-    (0 (cons scansion-unstressed-mark 'scansion-unstressed))
-    (1 (cons scansion-stressed-mark 'scansion-stressed))
-    (2 (cons scansion-secondary-mark 'scansion-stressed))
-    (_ (cons scansion-unknown-mark 'scansion-unknown))))
+(defun scansion--word-syllables (word)
+  "Analyze WORD as it appears in the buffer.
+Return (POSITIONS . STRESSES): letter indices of syllable nuclei and
+stress values (0, 1, 2, or nil for unknown), reconciled with the
+dictionary's syllable count."
+  (let* ((norm (scansion--normalize word))
+         (key (scansion--lookup-key norm))
+         (adjusted (scansion--silent-adjust norm (scansion--vowel-groups norm)))
+         (groups (car adjusted))
+         (dropped (cdr adjusted))
+         (accented (cl-loop for i below (length word)
+                            thereis (/= (downcase (aref word i))
+                                        (aref norm i)))))
+    ;; An explicit accent (belovèd, wingèd) marks a sounded vowel: undo
+    ;; a silent-letter drop of an accented letter.
+    (when (and dropped
+               (/= (downcase (aref word (car dropped)))
+                   (aref norm (car dropped))))
+      (setq groups (append groups (list dropped))
+            dropped nil))
+    (let ((estimate (length groups)))
+    (when (or groups dropped)
+      (let* ((override (cdr (assoc key scansion-stress-overrides)))
+             (variants (cond
+                        (override (list (scansion--pattern-to-list override)))
+                        (scansion--cmudict (gethash key scansion--cmudict))))
+             (variant (and variants
+                           (scansion--choose-variant variants estimate)))
+             (groups (if variants groups
+                       (scansion--hiatus-split norm groups)))
+             (estimate (length groups))
+             ;; Accented words never shrink below their spelling count.
+             (target (cond ((null variant) estimate)
+                           (accented (max (length variant) estimate))
+                           (t (length variant))))
+             (groups (scansion--reconcile norm groups dropped target))
+             (n (length groups))
+             (stresses
+              (cond
+               ((and (= n 1) (not override)
+                     (member key scansion-function-words))
+                '(0))
+               (variant (scansion--fit variant n))
+               ((= n 1) '(1))
+               (scansion-guess-unknown
+                (cl-loop for i below n collect (if (cl-evenp i) 1 0)))
+               (t (make-list n nil)))))
+        (cons (mapcar #'car groups) stresses))))))
 
 ;;;; Per-syllable overrides (buffer-local, marker-based)
 
 (defvar-local scansion--syllable-overrides nil
-  "Alist of (MARKER . STRESS) local overrides for individual syllables.")
+  "Alist of (MARKER . VALUE) local per-syllable overrides.
+VALUE is a stress number (0, 1, 2) or the symbol `elide'.  A stress
+value on a computed nucleus replaces its stress; on a vowel letter
+that is not a nucleus it *adds* a syllable there; `elide' removes
+the nucleus at that position.")
 
-(defun scansion--local-override (pos)
-  "Return the local stress override at buffer position POS, or nil."
-  (cdr (cl-find-if (lambda (cell)
-                     (eq (marker-position (car cell)) pos))
-                   scansion--syllable-overrides)))
+(defun scansion--line-overrides (bol eol)
+  "Return (POS . VALUE) overrides within BOL..EOL, dropping dead markers."
+  (let (result)
+    (setq scansion--syllable-overrides
+          (cl-delete-if (lambda (cell)
+                          (null (marker-position (car cell))))
+                        scansion--syllable-overrides))
+    (pcase-dolist (`(,marker . ,value) scansion--syllable-overrides)
+      (let ((pos (marker-position marker)))
+        (when (and (>= pos bol) (< pos eol))
+          (push (cons pos value) result))))
+    result))
 
-(defun scansion--set-local-override (pos stress)
-  "Set (or clear, if STRESS is nil) the syllable override at POS."
+(defun scansion--set-local-override (pos value)
+  "Set (or clear, if VALUE is nil) the syllable override at POS."
   (setq scansion--syllable-overrides
         (cl-delete-if (lambda (cell)
                         (let ((p (marker-position (car cell))))
@@ -265,132 +398,218 @@ Values are 0 (unstressed), 1 (stressed), 2 (secondary), or nil (unknown)."
                             (set-marker (car cell) nil)
                             t)))
                       scansion--syllable-overrides))
-  (when stress
-    (push (cons (copy-marker pos) stress) scansion--syllable-overrides)))
+  (when value
+    (push (cons (copy-marker pos) value) scansion--syllable-overrides)))
 
-;;;; Line analysis and rendering
+;;;; Line analysis
 
-(defconst scansion--word-regexp "[A-Za-z][A-Za-z']*")
+(defconst scansion--word-regexp "['’]?[[:alpha:]][[:alpha:]'’]*")
 
 (defun scansion--line-syllables ()
   "Analyze the current line.
-Return a list of (BUFFER-POS . STRESS) for each syllable nucleus,
-with local overrides applied."
-  (let ((eol (line-end-position))
-        (result nil))
+Return a sorted list of (BUFFER-POS . STRESS) for each syllable
+nucleus, with local overrides (stress changes, elisions, added
+syllables) applied."
+  (let* ((bol (line-beginning-position))
+         (eol (line-end-position))
+         (overrides (scansion--line-overrides bol eol))
+         (result nil))
     (save-excursion
-      (goto-char (line-beginning-position))
+      (goto-char bol)
       (while (re-search-forward scansion--word-regexp eol t)
-        (let* ((start (match-beginning 0))
-               (word (match-string-no-properties 0))
-               (positions (scansion--syllable-positions word))
-               (stresses (scansion--word-stress word (length positions))))
-          (cl-loop for offset in positions
-                   for stress in stresses
-                   for pos = (+ start offset)
-                   do (push (cons pos (or (scansion--local-override pos)
-                                          stress))
-                            result)))))
-    (nreverse result)))
+        (pcase (scansion--word-syllables (match-string-no-properties 0))
+          (`(,positions . ,stresses)
+           (cl-loop for offset in positions
+                    for stress in stresses
+                    do (push (cons (+ (match-beginning 0) offset) stress)
+                             result))))))
+    ;; Apply overrides: replace stress, elide, or add syllables.
+    (pcase-dolist (`(,pos . ,value) overrides)
+      (let ((cell (assq pos result)))
+        (cond
+         ((eq value 'elide)
+          (when cell (setq result (delq cell result))))
+         (cell (setcdr cell value))
+         ((scansion--vowel-p (aref (scansion--normalize
+                                    (char-to-string (char-after pos)))
+                                   0))
+          (push (cons pos value) result)))))
+    (sort result #'car-less-than-car)))
+
+;;;; Rendering
 
 (defun scansion--line-mark-string ()
-  "Return the propertized mark string for the current line, or nil."
-  (let ((syllables (scansion--line-syllables))
-        (bol (line-beginning-position)))
+  "Return the propertized mark string for the current line, or nil.
+Columns are display columns, so tabs and wide characters align."
+  (let ((syllables (scansion--line-syllables)))
     (when syllables
-      (let ((marks (make-string (1+ (- (caar (last syllables)) bol)) ?\s)))
-        (pcase-dolist (`(,pos . ,stress) syllables)
-          (let ((col (- pos bol))
-                (mark (scansion--mark stress)))
-            (aset marks col (car mark))
-            (put-text-property col (1+ col) 'face (cdr mark) marks)))
-        marks))))
+      (let (cells)
+        (save-excursion
+          (pcase-dolist (`(,pos . ,stress) syllables)
+            (goto-char pos)
+            (push (cons (current-column) stress) cells)))
+        (let ((marks (make-string (1+ (caar cells)) ?\s)))
+          (pcase-dolist (`(,col . ,stress) cells)
+            (pcase-let ((`(,char . ,face)
+                         (pcase stress
+                           (0 (cons scansion-unstressed-mark
+                                    'scansion-unstressed))
+                           (1 (cons scansion-stressed-mark
+                                    'scansion-stressed))
+                           (2 (cons scansion-secondary-mark
+                                    'scansion-stressed))
+                           (_ (cons scansion-unknown-mark
+                                    'scansion-unknown)))))
+              (aset marks col char)
+              (put-text-property col (1+ col) 'face face marks)))
+          marks)))))
 
 (defvar scansion-mode)
 
-(defun scansion--remove-overlays (&optional start end)
-  (remove-overlays (or start (point-min)) (or end (point-max)) 'scansion t))
+(defun scansion--remove-overlays (start end)
+  (remove-overlays start end 'scansion t))
 
-(defun scansion--refresh (&optional buffer)
-  "Rebuild all scansion overlays in BUFFER (default: current buffer)."
-  (with-current-buffer (or buffer (current-buffer))
-    (when scansion-mode
-      (scansion--load-cmudict)
-      (with-silent-modifications
-        (scansion--remove-overlays)
-        (save-excursion
-          (goto-char (point-min))
-          (while (not (eobp))
-            (let ((marks (scansion--line-mark-string)))
-              (when marks
-                (let* ((bol (line-beginning-position))
-                       (ov (make-overlay bol bol)))
-                  (overlay-put ov 'scansion t)
-                  (overlay-put ov 'before-string
-                               (concat marks (propertize "\n" 'cursor t))))))
-            (forward-line 1)))))))
+(defun scansion--refresh-region (beg end)
+  "Rebuild scansion overlays for the lines touching BEG..END."
+  (scansion--load-cmudict)
+  (with-silent-modifications
+    (save-excursion
+      (goto-char beg)
+      (setq beg (line-beginning-position))
+      (goto-char end)
+      (setq end (line-end-position))
+      (scansion--remove-overlays beg end)
+      (goto-char beg)
+      (while (and (<= (point) end) (not (eobp)))
+        (let ((marks (scansion--line-mark-string)))
+          (when marks
+            (let* ((bol (line-beginning-position))
+                   (ov (make-overlay bol (min (1+ bol) (line-end-position)))))
+              (overlay-put ov 'scansion t)
+              (overlay-put ov 'before-string
+                           (concat marks (propertize "\n" 'cursor t))))))
+        (forward-line 1)))))
 
-;;;; Idle refresh
+;;;; Change tracking and idle refresh
 
 (defvar-local scansion--timer nil)
+(defvar-local scansion--pending nil
+  "Markers (BEG . END) bounding unrefreshed changes, or nil.")
 
-(defun scansion--schedule-refresh (&rest _)
-  (when scansion--timer
-    (cancel-timer scansion--timer))
-  (setq scansion--timer
-        (run-with-idle-timer scansion-idle-delay nil
-                             #'scansion--refresh (current-buffer))))
+(defun scansion--after-change (beg end _len)
+  (when scansion-mode
+    (if scansion--pending
+        (progn
+          (set-marker (car scansion--pending)
+                      (min beg (marker-position (car scansion--pending))))
+          (set-marker (cdr scansion--pending)
+                      (max end (marker-position (cdr scansion--pending)))))
+      (setq scansion--pending (cons (copy-marker beg) (copy-marker end t))))
+    (when scansion--timer
+      (cancel-timer scansion--timer))
+    (setq scansion--timer
+          (run-with-idle-timer scansion-idle-delay nil
+                               #'scansion--flush (current-buffer)))))
+
+(defun scansion--flush (buffer)
+  "Refresh the pending changed region of BUFFER, if it still exists."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq scansion--timer nil)
+      (when (and scansion-mode scansion--pending)
+        (let ((beg (marker-position (car scansion--pending)))
+              (end (marker-position (cdr scansion--pending))))
+          (set-marker (car scansion--pending) nil)
+          (set-marker (cdr scansion--pending) nil)
+          (setq scansion--pending nil)
+          (scansion--refresh-region beg end))))))
 
 ;;;; Commands
 
 (defun scansion-refresh ()
   "Recompute scansion overlays for the whole buffer."
   (interactive)
-  (scansion--refresh))
+  (setq scansion--pending nil)
+  (scansion--refresh-region (point-min) (point-max)))
 
-(defun scansion--syllable-at-point ()
+(defun scansion--nucleus-at-point ()
   "Return the buffer position of the syllable nucleus nearest point."
-  (let* ((syllables (scansion--line-syllables))
-         (pt (point)))
+  (let ((syllables (scansion--line-syllables))
+        (pt (point)))
     (unless syllables
       (user-error "No syllables on this line"))
-    (caar (sort (copy-sequence syllables)
+    (caar (sort syllables
                 (lambda (a b)
                   (< (abs (- (car a) pt)) (abs (- (car b) pt))))))))
 
+(defun scansion--refresh-line ()
+  (scansion--refresh-region (line-beginning-position) (line-end-position)))
+
 (defun scansion-toggle-at-point (&optional clear)
-  "Toggle the stress mark of the syllable at point.
+  "Toggle the stress mark of the syllable nearest point.
 With prefix argument CLEAR, remove the local override instead."
   (interactive "P")
-  (let* ((pos (scansion--syllable-at-point))
-         (current (cdr (assoc pos (scansion--line-syllables)))))
+  (let* ((pos (scansion--nucleus-at-point))
+         (current (cdr (assq pos (scansion--line-syllables)))))
     (scansion--set-local-override
      pos (unless clear (if (eq current 1) 0 1)))
-    (scansion--refresh)))
+    (scansion--refresh-line)))
+
+(defun scansion-elide-at-point (&optional clear)
+  "Elide (remove) the syllable nearest point, as in \"heav'n\" or \"o'er\".
+With prefix argument CLEAR, remove the elision instead."
+  (interactive "P")
+  (let ((pos (if clear (point) (scansion--nucleus-at-point))))
+    (scansion--set-local-override pos (unless clear 'elide))
+    (scansion--refresh-line)))
+
+(defun scansion-add-syllable-at-point ()
+  "Add a syllable on the vowel at point, as in \"belovèd\" or \"wingèd\".
+Point must be on a vowel letter that is not already a nucleus.  The
+new syllable starts unstressed; use `scansion-toggle-at-point' to
+change it, or clear it with \\[universal-argument] \
+\\[scansion-toggle-at-point]."
+  (interactive)
+  (let ((ch (char-after)))
+    (unless (and ch (scansion--vowel-p
+                     (aref (scansion--normalize (char-to-string ch)) 0)))
+      (user-error "Point is not on a vowel"))
+    (when (assq (point) (scansion--line-syllables))
+      (user-error "Already a syllable here"))
+    (scansion--set-local-override (point) 0)
+    (scansion--refresh-line)))
+
+(defun scansion--word-at-point ()
+  "Return the verse word at point, or nil."
+  (save-excursion
+    (skip-chars-backward "[:alpha:]'’")
+    (when (looking-at scansion--word-regexp)
+      (match-string-no-properties 0))))
 
 (defun scansion-set-word (word pattern)
   "Globally override the stress PATTERN of WORD.
-PATTERN is a digit string, one digit per syllable:
-0 = unstressed, 1 = stressed, 2 = secondary.  An empty pattern
-removes the override.  Use `customize-save-variable' on
-`scansion-stress-overrides' to persist across sessions."
+PATTERN is a digit string, one digit per syllable: 0 = unstressed,
+1 = stressed, 2 = secondary.  Its length also sets the syllable
+count.  An empty pattern removes the override.  Use
+`customize-save-variable' on `scansion-stress-overrides' to persist
+across sessions."
   (interactive
-   (let* ((w (downcase (or (thing-at-point 'word t)
-                           (read-string "Word: "))))
-          (n (length (scansion--syllable-positions w))))
+   (let* ((w (or (scansion--word-at-point) (read-string "Word: ")))
+          (analysis (progn (scansion--load-cmudict)
+                           (scansion--word-syllables w)))
+          (current (mapconcat (lambda (s) (if s (number-to-string s) "x"))
+                              (cdr analysis) "")))
      (list w (read-string
-              (format "Stress pattern for %s (%d syllable%s, e.g. %s): "
-                      w n (if (= n 1) "" "s")
-                      (mapconcat #'number-to-string
-                                 (scansion--word-stress w n) ""))))))
-  (setq word (downcase word))
-  (setq scansion-stress-overrides
-        (assoc-delete-all word scansion-stress-overrides))
-  (unless (string-empty-p pattern)
-    (unless (string-match-p "\\`[012]+\\'" pattern)
-      (user-error "Pattern must contain only 0, 1, or 2"))
-    (push (cons word pattern) scansion-stress-overrides))
-  (scansion--refresh))
+              (format "Stress pattern for %s (currently %s): "
+                      w current)))))
+  (let ((key (scansion--lookup-key (scansion--normalize word))))
+    (setq scansion-stress-overrides
+          (assoc-delete-all key scansion-stress-overrides))
+    (unless (string-empty-p pattern)
+      (unless (string-match-p "\\`[012]+\\'" pattern)
+        (user-error "Pattern must contain only 0, 1, or 2"))
+      (push (cons key pattern) scansion-stress-overrides)))
+  (when scansion-mode (scansion-refresh)))
 
 (defconst scansion--feet
   '(((1 0)   . "trochaic")
@@ -442,16 +661,20 @@ removes the override.  Use `customize-save-variable' on
   :lighter " ˘/"
   (if scansion-mode
       (progn
-        (add-hook 'after-change-functions #'scansion--schedule-refresh nil t)
-        (scansion--refresh))
-    (remove-hook 'after-change-functions #'scansion--schedule-refresh t)
+        (add-hook 'after-change-functions #'scansion--after-change nil t)
+        (scansion-refresh))
+    (remove-hook 'after-change-functions #'scansion--after-change t)
     (when scansion--timer
       (cancel-timer scansion--timer)
       (setq scansion--timer nil))
+    (when scansion--pending
+      (set-marker (car scansion--pending) nil)
+      (set-marker (cdr scansion--pending) nil)
+      (setq scansion--pending nil))
     (dolist (cell scansion--syllable-overrides)
       (set-marker (car cell) nil))
     (setq scansion--syllable-overrides nil)
-    (scansion--remove-overlays)))
+    (scansion--remove-overlays (point-min) (point-max))))
 
 (provide 'scansion)
 ;;; scansion.el ends here
