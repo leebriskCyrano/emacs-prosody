@@ -1,10 +1,25 @@
 ;;; rhyme.el --- Rhyme-scheme highlighting for verse -*- lexical-binding: t; -*-
 
+;; Copyright (C) 2026 Lee B. Cyrano
+
 ;; Author: Lee B. Cyrano <git@leebriskcyrano.com>
-;; Version: 0.4
-;; Package-Requires: ((emacs "27.1"))
-;; Keywords: wp, poetry, prosody
+;; Assisted-by: Claude:claude-fable-5
 ;; URL: https://github.com/leebriskCyrano/emacs-prosody
+
+;; This file is part of emacs-prosody.
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Commentary:
 
@@ -107,6 +122,14 @@ tail — so weak polysyllabic coincidences do not link."
 
 (defconst rhyme--face-count 8
   "Number of rhyme-N faces; groups beyond this cycle.")
+
+(defface rhyme-slant '((t :underline (:style wave)))
+  "Face marking a slant rhyme (assonance or consonance).
+Combined with the group's rhyme-N color face.")
+
+(defface rhyme-eye '((t :underline t))
+  "Face marking an eye rhyme.
+Combined with the group's rhyme-N color face.")
 
 ;;;; Word analysis
 
@@ -298,12 +321,12 @@ keep nil group and kind slots.  Returns ENDINGS."
 
 (defun rhyme--kind-face (face kind)
   "Face spec for a word highlighted with FACE as KIND of rhyme.
-Perfect rhymes are plain; slant rhymes (assonance, consonance) get a
-wavy underline; eye rhymes a straight one."
+Perfect rhymes are plain; slant rhymes (assonance, consonance) add
+`rhyme-slant'; eye rhymes add `rhyme-eye'."
   (pcase kind
     ('perfect face)
-    ('eye (list face '(:underline t)))
-    (_ (list face '(:underline (:style wave))))))
+    ('eye (list 'rhyme-eye face))
+    (_ (list 'rhyme-slant face))))
 
 (defun rhyme--refresh ()
   "Recompute rhyme overlays for the whole buffer."

@@ -1,10 +1,25 @@
 ;;; scansion.el --- Line-by-line scansion overlays for verse -*- lexical-binding: t; -*-
 
+;; Copyright (C) 2026 Lee B. Cyrano
+
 ;; Author: Lee B. Cyrano <git@leebriskcyrano.com>
-;; Version: 0.4
-;; Package-Requires: ((emacs "27.1"))
-;; Keywords: wp, poetry, prosody
+;; Assisted-by: Claude:claude-fable-5
 ;; URL: https://github.com/leebriskCyrano/emacs-prosody
+
+;; This file is part of emacs-prosody.
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Commentary:
 
@@ -126,7 +141,7 @@ them into strong positions."
 ;;;; Faces
 
 (defface scansion-stressed
-  '((t :inherit font-lock-keyword-face :weight bold))
+  '((t :inherit (bold font-lock-keyword-face)))
   "Face for stressed syllable marks.")
 
 (defface scansion-unstressed
@@ -138,15 +153,15 @@ them into strong positions."
   "Face for unknown syllable marks.")
 
 (defface scansion-promoted
-  '((t :inherit scansion-stressed :weight normal :slant italic))
+  '((t :inherit (italic scansion-stressed)))
   "Face for syllables the meter promotes into a strong position.")
 
 (defface scansion-demoted
-  '((t :inherit scansion-unstressed :slant italic))
+  '((t :inherit (italic scansion-unstressed)))
   "Face for syllables the meter demotes into a weak position.")
 
 (defface scansion-substitution
-  '((t :inherit warning :weight bold))
+  '((t :inherit (bold warning)))
   "Face for syllables whose lexical stress resists the meter.")
 
 ;;;; Word normalization

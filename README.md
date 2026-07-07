@@ -77,7 +77,18 @@ missing from the dictionary fall back to spelling rimes.
 `rhyme-describe` echoes the scheme ("ABAB CC", lowercase for slant,
 `-` for unrhymed).
 
-## Install (Doom Emacs)
+## Install
+
+### MELPA (planned)
+
+The intended recipe ships only the elisp; the dictionary is
+downloaded on first use (see below):
+
+```elisp
+(prosody :fetcher github :repo "leebriskCyrano/emacs-prosody")
+```
+
+### Doom Emacs, from a local clone
 
 In `packages.el`:
 
@@ -152,7 +163,8 @@ No keybindings are defined; bind these however you like (or just use `M-x`).
 - `rhyme-show-letters` — show A/B/C letters after rhyming lines (default `t`)
 - Faces: `scansion-stressed`, `scansion-unstressed`, `scansion-unknown`,
   `scansion-promoted`, `scansion-demoted`, `scansion-substitution`;
-  `rhyme-1` ... `rhyme-8` (groups cycle through them)
+  `rhyme-1` ... `rhyme-8` (groups cycle through them), `rhyme-slant`,
+  `rhyme-eye`
 
 ## Benchmarks
 
@@ -217,3 +229,13 @@ emacs -Q --batch -L . -l test/rhyme-test.el -f ert-run-tests-batch-and-exit
   waits for `scansion-idle-delay`); rhyme recomputes the whole buffer
   after `rhyme-idle-delay` — both stay cheap because only line
   analysis is repeated.
+
+## License
+
+GPL-3.0-or-later — see [LICENSE](LICENSE).
+
+The vendored `cmudict.dict` is the [CMU Pronouncing
+Dictionary](https://github.com/cmusphinx/cmudict), copyright Carnegie
+Mellon University, under the BSD-2-Clause license.  It is not part of
+the MELPA package, which downloads it (with consent, checksum-verified)
+on first use.
